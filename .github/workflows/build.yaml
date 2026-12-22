@@ -1,3 +1,4 @@
+# .github/workflows/build-ui-security.yml
 name: Build UI Security Android APK
 
 on:
@@ -121,8 +122,8 @@ jobs:
                   applicationId = "com.uisecurity.app"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.2"
                   buildConfigField("String", "DEFAULT_TARGET_PACKAGES", "\"com.watuke.app,com.samsung.android.kgclient\"")
                   buildConfigField("String", "DEFAULT_KEYWORDS", "\"fanya malipo ya siku,malipo ya siku,shilingi,watu,650880,paybill\"")
               }
@@ -206,9 +207,9 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service
               xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged|typeWindowContentChanged"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:notificationTimeout="150"
+              android:notificationTimeout="200"
               android:canRetrieveWindowContent="true"
               android:description="@string/accessibility_description" />
           EOF
@@ -216,7 +217,7 @@ jobs:
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">UI Security</string>
-              <string name="accessibility_description">Monitors foreground windows and visible text, overlaying a persistent block screen with a visible GO HOME (UNLOCK) button when a target package or keyword matches.</string>
+              <string name="accessibility_description">Monitors foreground windows, sends quiet alerts, waits 3 seconds before locking, and uses Back + explicit Home launcher intent on unlock.</string>
           </resources>
           EOF
 
@@ -251,7 +252,7 @@ jobs:
                           "UI Security Alerts",
                           NotificationManager.IMPORTANCE_HIGH
                       ).apply {
-                          description = "Alerts when a target package or keyword matches."
+                          description = "Quiet alerts when a target package or keyword is detected."
                       }
                       manager.createNotificationChannel(channel)
                   }
@@ -283,6 +284,8 @@ jobs:
 
           import android.accessibilityservice.AccessibilityService
           import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
           import android.graphics.Color
           import android.graphics.PixelFormat
           import android.os.Build
@@ -305,8 +308,27 @@ jobs:
               private var isShowing = false
               private var lastDismissedMs = 0L
 
-              fun isInCooldown(cooldownMs: Long = 2000L): Boolean {
+              fun isInCooldown(cooldownMs: Long = 15000L): Boolean {
                   return System.currentTimeMillis() - lastDismissedMs < cooldownMs
+              }
+
+              fun launchHomeScreen(service: AccessibilityService) {
+                  try {
+                      val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                          addCategory(Intent.CATEGORY_HOME)
+                          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                      }
+                      val resolved = service.packageManager.resolveActivity(
+                          Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                          PackageManager.MATCH_DEFAULT_ONLY
+                      )
+                      resolved?.activityInfo?.packageName?.let { launcherPkg ->
+                          homeIntent.setPackage(launcherPkg)
+                      }
+                      service.startActivity(homeIntent)
+                  } catch (_: Exception) {
+                  }
+                  service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
               }
 
               fun showUntilHome(service: AccessibilityService, matchedReason: String, matchedSource: String) {
@@ -340,7 +362,7 @@ jobs:
                       }
 
                       val detail = TextView(service).apply {
-                          text = "Match: $matchedReason\n\nSource: $matchedSource\n\nTap GO HOME (UNLOCK) below to exit to Home."
+                          text = "Stayed >3s on screen\n\nMatch: $matchedReason\n\nSource: $matchedSource\n\nTap GO HOME (UNLOCK) below to exit to Home."
                           textSize = 16f
                           setTextColor(Color.parseColor("#E5E7EB"))
                           gravity = Gravity.CENTER
@@ -367,7 +389,10 @@ jobs:
                           setOnClickListener {
                               lastDismissedMs = System.currentTimeMillis()
                               hide()
-                              service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                              service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                              mainHandler.postDelayed({
+                                  launchHomeScreen(service)
+                              }, 250L)
                           }
                       }
 
@@ -449,12 +474,19 @@ jobs:
           import android.content.pm.PackageManager
           import android.net.Uri
           import android.util.Log
+          import java.util.regex.Pattern
 
           object PackageDefense {
               private const val TAG = "UISecurity"
               private const val PREFS_NAME = "uisecurity"
               private const val KEY_TARGETS = "target_packages"
               private const val KEY_KEYWORDS = "target_keywords"
+
+              private val IGNORED_KEYWORD_PACKAGES = setOf(
+                  "com.android.systemui",
+                  "com.whatsapp",
+                  "com.whatsapp.w4b"
+              )
 
               private fun splitList(raw: String?): List<String> {
                   return raw
@@ -468,6 +500,10 @@ jobs:
               fun defaultTargets(): List<String> = splitList(BuildConfig.DEFAULT_TARGET_PACKAGES)
 
               fun defaultKeywords(): List<String> = splitList(BuildConfig.DEFAULT_KEYWORDS)
+
+              fun isIgnoredForKeywords(packageName: String): Boolean {
+                  return packageName in IGNORED_KEYWORD_PACKAGES
+              }
 
               fun targetPackages(context: Context): List<String> {
                   val parsed = splitList(
@@ -529,7 +565,9 @@ jobs:
                   val lower = textBlob.lowercase()
                   for (kw in keywords) {
                       val cleanKw = kw.trim().lowercase()
-                      if (cleanKw.isNotEmpty() && lower.contains(cleanKw)) {
+                      if (cleanKw.isEmpty()) continue
+                      val regex = Pattern.compile("\\b" + Pattern.quote(cleanKw) + "\\b")
+                      if (regex.matcher(lower).find()) {
                           return kw.trim()
                       }
                   }
@@ -574,6 +612,8 @@ jobs:
           import android.accessibilityservice.AccessibilityService
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.os.Handler
+          import android.os.Looper
           import android.provider.Settings
           import android.util.Log
           import android.view.accessibility.AccessibilityEvent
@@ -581,13 +621,28 @@ jobs:
 
           class SecurityAccessibilityService : AccessibilityService() {
 
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private var pendingLockRunnable: Runnable? = null
+              private var pendingSignature: String? = null
+
               private var lastHomeActionMs = 0L
               private var lastNotifyMs = 0L
+              private var lastNotifySignature: String? = null
+
+              private val dwellMs = 3000L
+              private val overlayCooldownMs = 15000L
+              private val notifyCooldownMs = 15000L
 
               private fun isLauncherPackage(packageName: String): Boolean {
                   val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                   val resolved = packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
                   return resolved?.activityInfo?.packageName == packageName
+              }
+
+              private fun cancelPendingLock() {
+                  pendingLockRunnable?.let { mainHandler.removeCallbacks(it) }
+                  pendingLockRunnable = null
+                  pendingSignature = null
               }
 
               private fun collectNodeText(node: AccessibilityNodeInfo?, out: StringBuilder, depth: Int = 0) {
@@ -602,13 +657,19 @@ jobs:
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-                  val detectedPackage = event?.packageName?.toString() ?: return
+                  if (event == null) return
+                  if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) return
+
+                  val detectedPackage = event.packageName?.toString() ?: return
                   if (detectedPackage == packageName) return
 
                   if (isLauncherPackage(detectedPackage)) {
+                      cancelPendingLock()
                       OverlayBlocker.hide()
                       return
                   }
+
+                  if (detectedPackage == "com.android.systemui") return
 
                   val targets = PackageDefense.targetPackages(this)
                   val keywords = PackageDefense.targetKeywords(this)
@@ -620,15 +681,15 @@ jobs:
                       .putLong("last_seen", now)
                       .apply()
 
-                  val className = event?.className?.toString() ?: "window"
+                  val className = event.className?.toString() ?: "window"
                   val matchedSource = "$detectedPackage ($className)"
 
                   val matchedTarget = PackageDefense.matchingTarget(detectedPackage, targets)
                   var matchedReason: String? = matchedTarget?.let { "Package: $it" }
 
-                  if (matchedReason == null) {
+                  if (matchedReason == null && !PackageDefense.isIgnoredForKeywords(detectedPackage)) {
                       val textBuilder = StringBuilder()
-                      event?.text?.forEach { textBuilder.append(it).append(' ') }
+                      event.text?.forEach { textBuilder.append(it).append(' ') }
                       rootInActiveWindow?.let { root ->
                           collectNodeText(root, textBuilder)
                           root.recycle()
@@ -638,46 +699,71 @@ jobs:
                       }
                   }
 
-                  if (matchedReason != null) {
-                      if (OverlayBlocker.isInCooldown(2000L)) return
+                  if (matchedReason == null) {
+                      cancelPendingLock()
+                      return
+                  }
 
+                  val signature = "$detectedPackage|$matchedReason"
+                  if (OverlayBlocker.isInCooldown(overlayCooldownMs)) return
+
+                  if (now - lastNotifyMs > notifyCooldownMs || lastNotifySignature != signature) {
+                      lastNotifyMs = now
+                      lastNotifySignature = signature
+                      AlertHelper.notifyEvent(
+                          this,
+                          "UI Security Alert",
+                          "$matchedReason detected on $detectedPackage. Waiting 3s before lock.",
+                          2001
+                      )
+                  }
+
+                  if (pendingSignature == signature) return
+
+                  cancelPendingLock()
+                  pendingSignature = signature
+                  val capturedReason = matchedReason!!
+                  val runnable = Runnable {
+                      val currentPkg = rootInActiveWindow?.packageName?.toString()
+                      if (currentPkg != null && currentPkg != detectedPackage) {
+                          cancelPendingLock()
+                          return@Runnable
+                      }
+
+                      val triggeredAt = System.currentTimeMillis()
                       getSharedPreferences("uisecurity", MODE_PRIVATE)
                           .edit()
-                          .putString("last_blocked", "$matchedReason via $matchedSource @ $now")
+                          .putString("last_blocked", "$capturedReason via $matchedSource @ $triggeredAt")
                           .apply()
 
-                      Log.w("UISecurity", "Blocked match: $matchedReason on $matchedSource")
+                      Log.w("UISecurity", "3s dwell reached. Locking: $capturedReason on $matchedSource")
 
                       if (Settings.canDrawOverlays(this)) {
-                          OverlayBlocker.showUntilHome(this, matchedReason!!, matchedSource)
-                      } else if (now - lastHomeActionMs > 3000L) {
-                          lastHomeActionMs = now
-                          performGlobalAction(GLOBAL_ACTION_HOME)
+                          OverlayBlocker.showUntilHome(this, capturedReason, matchedSource)
+                      } else if (triggeredAt - lastHomeActionMs > 3000L) {
+                          lastHomeActionMs = triggeredAt
+                          OverlayBlocker.launchHomeScreen(this)
                       }
-
-                      if (now - lastNotifyMs > 5000L) {
-                          lastNotifyMs = now
-                          AlertHelper.notifyEvent(
-                              this,
-                              "UI Security Block Active",
-                              "$matchedReason on $matchedSource. Tap GO HOME (UNLOCK) to exit.",
-                              2001
-                          )
-                      }
+                      pendingLockRunnable = null
+                      pendingSignature = null
                   }
+                  pendingLockRunnable = runnable
+                  mainHandler.postDelayed(runnable, dwellMs)
               }
 
               override fun onInterrupt() {
+                  cancelPendingLock()
                   Log.w("UISecurity", "Accessibility monitoring interrupted")
               }
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
                   AlertHelper.ensureChannel(this)
-                  Log.i("UISecurity", "Accessibility protection connected")
+                  Log.i("UISecurity", "Accessibility protection connected (3s dwell + Home intent)")
               }
 
               override fun onDestroy() {
+                  cancelPendingLock()
                   OverlayBlocker.hide()
                   super.onDestroy()
               }
@@ -758,7 +844,7 @@ jobs:
                   }
 
                   val heading = TextView(this).apply {
-                      text = "UI SECURITY"
+                      text = "UI SECURITY (3s Timer)"
                       textSize = 26f
                       setTextColor(Color.BLACK)
                   }
@@ -779,7 +865,7 @@ jobs:
                   }
 
                   val kwLabel = TextView(this).apply {
-                      text = "Screen keywords to trap (comma-separated):"
+                      text = "Screen keywords to trap (comma-separated, whole-word):"
                       textSize = 14f
                       setTextColor(Color.DKGRAY)
                       setPadding(0, 14, 0, 6)
@@ -898,7 +984,9 @@ jobs:
                   val batteryExempt = pm.isIgnoringBatteryOptimizations(packageName)
 
                   status.text = buildString {
-                      append("Targets: $targets (exact + sub-packages/processes)\n")
+                      append("Mode: 3s dwell timer + 15s cooldown\n")
+                      append("Ignored for keywords: System UI, WhatsApp\n\n")
+                      append("Targets: $targets\n")
                       append("Keywords: $keywords\n\n")
                       append("Package status: ${PackageDefense.inspectAll(this@MainActivity)}\n\n")
                       append("Overlay permission: ${if (overlayOk) "GRANTED" else "NOT GRANTED"}\n")
