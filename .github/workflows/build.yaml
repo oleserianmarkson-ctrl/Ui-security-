@@ -1,0 +1,690 @@
+name: Build UI Security Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate UI Security project
+        shell: bash
+        run: |
+          mkdir -p app/src/main/java/com/uisecurity/app
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "UISecurity"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.uisecurity.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.uisecurity.app"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+                  buildConfigField("String", "DEFAULT_TARGET_PACKAGE", "\"com.watuke.app\"")
+              }
+
+              buildFeatures {
+                  buildConfig = true
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:supportsRtl="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".SecurityAccessibilityService"
+                      android:label="UI Security Protection"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <receiver
+                      android:name=".PackageChangeReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.PACKAGE_ADDED" />
+                          <action android:name="android.intent.action.PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.PACKAGE_CHANGED" />
+                          <action android:name="android.intent.action.PACKAGE_REMOVED" />
+                          <data android:scheme="package" />
+                      </intent-filter>
+                  </receiver>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="150"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/accessibility_description" />
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">UI Security</string>
+              <string name="accessibility_description">Monitors foreground windows and overlays a persistent block screen until you tap Go Home when the target package appears.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/java/com/uisecurity/app/AlertHelper.kt <<'EOF'
+          package com.uisecurity.app
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.content.Context
+          import android.os.Build
+          import androidx.core.app.NotificationCompat
+
+          object AlertHelper {
+              const val CHANNEL_ID = "ui_security_alerts"
+
+              fun ensureChannel(context: Context) {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "UI Security Alerts",
+                          NotificationManager.IMPORTANCE_HIGH
+                      ).apply {
+                          description = "Alerts when the target package appears or changes."
+                      }
+                      manager.createNotificationChannel(channel)
+                  }
+              }
+
+              fun notifyEvent(context: Context, title: String, message: String, id: Int = 1001) {
+                  ensureChannel(context)
+                  val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                      .setContentTitle(title)
+                      .setContentText(message)
+                      .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .setAutoCancel(true)
+                      .build()
+                  manager.notify(id, notification)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/uisecurity/app/OverlayBlocker.kt <<'EOF'
+          package com.uisecurity.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          object OverlayBlocker {
+              private var overlayView: View? = null
+              private var windowManager: WindowManager? = null
+              private var isShowing = false
+
+              fun showUntilHome(service: AccessibilityService, targetPackage: String, matchedSource: String) {
+                  if (isShowing) return
+
+                  val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  windowManager = wm
+
+                  val container = LinearLayout(service).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.parseColor("#111318"))
+                      setPadding(64, 96, 64, 96)
+                      isClickable = true
+                      isFocusable = true
+                  }
+
+                  val title = TextView(service).apply {
+                      text = "BLOCKED BY UI SECURITY"
+                      textSize = 24f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                  }
+
+                  val detail = TextView(service).apply {
+                      text = "Target activity detected:\n$targetPackage\n\nMatched: $matchedSource\n\nScreen stays locked until you tap Go Home."
+                      textSize = 16f
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                      gravity = Gravity.CENTER
+                      setPadding(0, 36, 0, 56)
+                  }
+
+                  val goHomeButton = Button(service).apply {
+                      text = "Go Home"
+                      contentDescription = "Go Home"
+                      textSize = 18f
+                      setBackgroundColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
+                      setOnClickListener {
+                          hide()
+                          service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                      }
+                  }
+
+                  container.addView(title)
+                  container.addView(detail)
+                  container.addView(goHomeButton)
+
+                  val params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.CENTER
+                  }
+
+                  try {
+                      wm.addView(container, params)
+                      overlayView = container
+                      isShowing = true
+                  } catch (_: Exception) {
+                      overlayView = null
+                      isShowing = false
+                  }
+              }
+
+              fun hide() {
+                  val view = overlayView ?: return
+                  val wm = windowManager ?: return
+                  try {
+                      wm.removeViewImmediate(view)
+                  } catch (_: Exception) {
+                      try {
+                          wm.removeView(view)
+                      } catch (_: Exception) {
+                      }
+                  } finally {
+                      overlayView = null
+                      isShowing = false
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/uisecurity/app/PackageDefense.kt <<'EOF'
+          package com.uisecurity.app
+
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.util.Log
+
+          object PackageDefense {
+              private const val TAG = "UISecurity"
+              private const val PREFS_NAME = "uisecurity"
+              private const val KEY_TARGET = "target_package"
+
+              fun targetPackage(context: Context): String {
+                  return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                      .getString(KEY_TARGET, BuildConfig.DEFAULT_TARGET_PACKAGE)
+                      ?.trim()
+                      ?.ifEmpty { BuildConfig.DEFAULT_TARGET_PACKAGE }
+                      ?: BuildConfig.DEFAULT_TARGET_PACKAGE
+              }
+
+              fun setTargetPackage(context: Context, pkg: String) {
+                  val cleaned = pkg.trim().ifEmpty { BuildConfig.DEFAULT_TARGET_PACKAGE }
+                  context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                      .edit()
+                      .putString(KEY_TARGET, cleaned)
+                      .apply()
+              }
+
+              fun isRelatedPackage(packageName: String?, target: String): Boolean {
+                  if (packageName.isNullOrBlank()) return false
+                  val cleanPkg = packageName.trim()
+                  val cleanTarget = target.trim()
+                  return cleanPkg == cleanTarget ||
+                      cleanPkg.startsWith("$cleanTarget.") ||
+                      cleanPkg.startsWith("$cleanTarget:")
+              }
+
+              fun inspect(context: Context): String {
+                  val target = targetPackage(context)
+                  return try {
+                      val info = context.packageManager.getApplicationInfo(
+                          target,
+                          PackageManager.ApplicationInfoFlags.of(0)
+                      )
+                      if (info.enabled) "TARGET FOUND: installed and enabled"
+                      else "TARGET FOUND: installed but disabled"
+                  } catch (_: PackageManager.NameNotFoundException) {
+                      "Target package not found or not visible"
+                  } catch (e: Exception) {
+                      Log.e(TAG, "Package inspection failed", e)
+                      "Could not inspect target: ${e.javaClass.simpleName}"
+                  }
+              }
+
+              fun requestUninstall(context: Context) {
+                  val target = targetPackage(context)
+                  try {
+                      val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$target"))
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      context.startActivity(intent)
+                  } catch (e: Exception) {
+                      Log.e(TAG, "Uninstall request failed", e)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/uisecurity/app/SecurityAccessibilityService.kt <<'EOF'
+          package com.uisecurity.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.provider.Settings
+          import android.util.Log
+          import android.view.accessibility.AccessibilityEvent
+
+          class SecurityAccessibilityService : AccessibilityService() {
+
+              private var lastAlertMs = 0L
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  val detectedPackage = event?.packageName?.toString() ?: return
+                  val target = PackageDefense.targetPackage(this)
+                  val now = System.currentTimeMillis()
+
+                  getSharedPreferences("uisecurity", MODE_PRIVATE)
+                      .edit()
+                      .putString("last_package", detectedPackage)
+                      .putLong("last_seen", now)
+                      .apply()
+
+                  if (PackageDefense.isRelatedPackage(detectedPackage, target)) {
+                      val className = event?.className?.toString() ?: "window"
+                      val matchedSource = "$detectedPackage ($className)"
+
+                      getSharedPreferences("uisecurity", MODE_PRIVATE)
+                          .edit()
+                          .putString("last_blocked", "$matchedSource @ $now")
+                          .apply()
+
+                      Log.w("UISecurity", "Blocked target-related window: $matchedSource")
+
+                      if (Settings.canDrawOverlays(this)) {
+                          OverlayBlocker.showUntilHome(this, target, matchedSource)
+                      } else if (now - lastAlertMs > 3000L) {
+                          lastAlertMs = now
+                          performGlobalAction(GLOBAL_ACTION_HOME)
+                      }
+
+                      if (now - lastAlertMs > 5000L) {
+                          lastAlertMs = now
+                          AlertHelper.notifyEvent(
+                              this,
+                              "UI Security Block Active",
+                              "Detected $matchedSource. Tap Go Home on the overlay to exit.",
+                              2001
+                          )
+                      }
+                  }
+              }
+
+              override fun onInterrupt() {
+                  Log.w("UISecurity", "Accessibility monitoring interrupted")
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  AlertHelper.ensureChannel(this)
+                  Log.i("UISecurity", "Accessibility protection connected")
+              }
+
+              override fun onDestroy() {
+                  OverlayBlocker.hide()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/uisecurity/app/PackageChangeReceiver.kt <<'EOF'
+          package com.uisecurity.app
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.util.Log
+
+          class PackageChangeReceiver : BroadcastReceiver() {
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  val changedPackage = intent.data?.schemeSpecificPart ?: return
+                  val target = PackageDefense.targetPackage(context)
+
+                  if (PackageDefense.isRelatedPackage(changedPackage, target)) {
+                      val status = PackageDefense.inspect(context)
+                      val summary = "$changedPackage: $status (${intent.action})"
+
+                      Log.w("UISecurity", "Target package change. $summary")
+                      context.getSharedPreferences("uisecurity", Context.MODE_PRIVATE)
+                          .edit()
+                          .putString("package_event", summary)
+                          .apply()
+
+                      AlertHelper.notifyEvent(
+                          context,
+                          "UI Security Package Event",
+                          summary,
+                          2002
+                      )
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/uisecurity/app/MainActivity.kt <<'EOF'
+          package com.uisecurity.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+              private lateinit var targetInput: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  requestInitialRuntimePermissions()
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(36, 36, 36, 36)
+                      setBackgroundColor(Color.WHITE)
+                  }
+
+                  val heading = TextView(this).apply {
+                      text = "UI SECURITY"
+                      textSize = 26f
+                      setTextColor(Color.BLACK)
+                  }
+
+                  targetInput = EditText(this).apply {
+                      setText(PackageDefense.targetPackage(this@MainActivity))
+                      hint = "Target package name"
+                      setTextColor(Color.BLACK)
+                  }
+
+                  status = TextView(this).apply {
+                      textSize = 15f
+                      setTextColor(Color.BLACK)
+                      setPadding(0, 24, 0, 24)
+                  }
+
+                  fun addButton(label: String, action: () -> Unit) {
+                      val button = Button(this).apply {
+                          text = label
+                          contentDescription = label
+                          setOnClickListener { action() }
+                      }
+                      layout.addView(
+                          button,
+                          ViewGroup.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                          )
+                      )
+                  }
+
+                  layout.addView(heading)
+                  layout.addView(targetInput)
+                  layout.addView(status)
+
+                  addButton("Save target package") {
+                      PackageDefense.setTargetPackage(this, targetInput.text.toString())
+                      refreshStatus()
+                  }
+
+                  addButton("Enable UI Security Accessibility") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+
+                  addButton("Allow Display over other apps") {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  }
+
+                  addButton("Disable battery optimization") {
+                      val pm = getSystemService(POWER_SERVICE) as PowerManager
+                      if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                      } else {
+                          startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                      }
+                  }
+
+                  addButton("Open App Info (Restricted settings)") {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  }
+
+                  addButton("Request removal of target package") {
+                      PackageDefense.requestUninstall(this)
+                  }
+
+                  addButton("Refresh protection report") {
+                      refreshStatus()
+                  }
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(layout)
+                  setContentView(scroll)
+
+                  refreshStatus()
+              }
+
+              private fun requestInitialRuntimePermissions() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
+                      }
+                  }
+              }
+
+              private fun refreshStatus() {
+                  val prefs = getSharedPreferences("uisecurity", MODE_PRIVATE)
+                  val lastPackage = prefs.getString("last_package", "No package event recorded")
+                  val lastBlocked = prefs.getString("last_blocked", "None yet")
+                  val lastEvent = prefs.getString("package_event", "No target package change recorded")
+                  val target = PackageDefense.targetPackage(this)
+                  val overlayOk = Settings.canDrawOverlays(this)
+                  val pm = getSystemService(POWER_SERVICE) as PowerManager
+                  val batteryExempt = pm.isIgnoringBatteryOptimizations(packageName)
+
+                  status.text = buildString {
+                      append("Target: $target (matches exact + sub-packages/processes)\n\n")
+                      append("Package status: ${PackageDefense.inspect(this@MainActivity)}\n\n")
+                      append("Overlay permission: ${if (overlayOk) "GRANTED" else "NOT GRANTED"}\n")
+                      append("Battery optimization exempt: ${if (batteryExempt) "YES" else "NO"}\n\n")
+                      append("Last app reported by Android: $lastPackage\n")
+                      append("Last blocked match: $lastBlocked\n")
+                      append("Last target package event: $lastEvent")
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  if (::status.isInitialized) refreshStatus()
+              }
+          }
+          EOF
+
+      - name: Build UI Security APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Verify APK
+        run: |
+          test -f app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload UI Security APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: UI-Security-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
