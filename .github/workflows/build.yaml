@@ -71,6 +71,7 @@ jobs:
           mkdir -p app/src/main/java/com/uisecurity/app
           mkdir -p app/src/main/res/xml
           mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/drawable
 
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -122,7 +123,8 @@ jobs:
                   targetSdk = 35
                   versionCode = 1
                   versionName = "1.0"
-                  buildConfigField("String", "DEFAULT_TARGET_PACKAGE", "\"com.watuke.app\"")
+                  buildConfigField("String", "DEFAULT_TARGET_PACKAGES", "\"com.watuke.app,com.samsung.android.kgclient\"")
+                  buildConfigField("String", "DEFAULT_KEYWORDS", "\"fanya malipo ya siku,malipo ya siku,shilingi,watu,650880,paybill\"")
               }
 
               buildFeatures {
@@ -207,23 +209,34 @@ jobs:
               android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged|typeWindowContentChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:notificationTimeout="150"
-              android:canRetrieveWindowContent="false"
+              android:canRetrieveWindowContent="true"
               android:description="@string/accessibility_description" />
           EOF
 
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">UI Security</string>
-              <string name="accessibility_description">Monitors foreground windows and overlays a persistent block screen until you tap Go Home when the target package appears.</string>
+              <string name="accessibility_description">Monitors foreground windows and visible text, overlaying a persistent block screen with a visible GO HOME (UNLOCK) button when a target package or keyword matches.</string>
           </resources>
+          EOF
+
+          cat > app/src/main/res/drawable/go_home_button_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FFFFFF" />
+              <stroke android:width="3dp" android:color="#22C55E" />
+              <corners android:radius="14dp" />
+          </shape>
           EOF
 
           cat > app/src/main/java/com/uisecurity/app/AlertHelper.kt <<'EOF'
           package com.uisecurity.app
 
+          import android.Manifest
           import android.app.NotificationChannel
           import android.app.NotificationManager
           import android.content.Context
+          import android.content.pm.PackageManager
           import android.os.Build
           import androidx.core.app.NotificationCompat
 
@@ -238,13 +251,18 @@ jobs:
                           "UI Security Alerts",
                           NotificationManager.IMPORTANCE_HIGH
                       ).apply {
-                          description = "Alerts when the target package appears or changes."
+                          description = "Alerts when a target package or keyword matches."
                       }
                       manager.createNotificationChannel(channel)
                   }
               }
 
               fun notifyEvent(context: Context, title: String, message: String, id: Int = 1001) {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          return
+                      }
+                  }
                   ensureChannel(context)
                   val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                   val notification = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -267,13 +285,17 @@ jobs:
           import android.content.Context
           import android.graphics.Color
           import android.graphics.PixelFormat
+          import android.os.Build
           import android.os.Handler
           import android.os.Looper
           import android.view.Gravity
           import android.view.View
+          import android.view.ViewGroup
           import android.view.WindowManager
           import android.widget.Button
+          import android.widget.FrameLayout
           import android.widget.LinearLayout
+          import android.widget.ScrollView
           import android.widget.TextView
 
           object OverlayBlocker {
@@ -281,21 +303,33 @@ jobs:
               private var overlayView: View? = null
               private var windowManager: WindowManager? = null
               private var isShowing = false
+              private var lastDismissedMs = 0L
 
-              fun showUntilHome(service: AccessibilityService, targetPackage: String, matchedSource: String) {
+              fun isInCooldown(cooldownMs: Long = 2000L): Boolean {
+                  return System.currentTimeMillis() - lastDismissedMs < cooldownMs
+              }
+
+              fun showUntilHome(service: AccessibilityService, matchedReason: String, matchedSource: String) {
                   mainHandler.post {
                       if (isShowing) return@post
 
                       val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                       windowManager = wm
 
-                      val container = LinearLayout(service).apply {
-                          orientation = LinearLayout.VERTICAL
-                          gravity = Gravity.CENTER
-                          setBackgroundColor(Color.parseColor("#111318"))
-                          setPadding(64, 96, 64, 96)
+                      val root = FrameLayout(service).apply {
+                          setBackgroundColor(Color.parseColor("#0B0D12"))
                           isClickable = true
                           isFocusable = true
+                      }
+
+                      val scroll = ScrollView(service).apply {
+                          isFillViewport = true
+                          setPadding(48, 96, 48, 220)
+                      }
+
+                      val content = LinearLayout(service).apply {
+                          orientation = LinearLayout.VERTICAL
+                          gravity = Gravity.CENTER
                       }
 
                       val title = TextView(service).apply {
@@ -306,28 +340,61 @@ jobs:
                       }
 
                       val detail = TextView(service).apply {
-                          text = "Target activity detected:\n$targetPackage\n\nMatched: $matchedSource\n\nScreen stays locked until you tap Go Home."
+                          text = "Match: $matchedReason\n\nSource: $matchedSource\n\nTap GO HOME (UNLOCK) below to exit to Home."
                           textSize = 16f
                           setTextColor(Color.parseColor("#E5E7EB"))
                           gravity = Gravity.CENTER
-                          setPadding(0, 36, 0, 56)
+                          setPadding(0, 32, 0, 32)
+                      }
+
+                      content.addView(title)
+                      content.addView(detail)
+                      scroll.addView(content)
+
+                      val bottomBar = LinearLayout(service).apply {
+                          orientation = LinearLayout.VERTICAL
+                          setBackgroundColor(Color.parseColor("#111827"))
+                          setPadding(36, 28, 36, 72)
                       }
 
                       val goHomeButton = Button(service).apply {
-                          text = "Go Home"
+                          text = "GO HOME (UNLOCK)"
                           contentDescription = "Go Home"
                           textSize = 18f
-                          setBackgroundColor(Color.WHITE)
+                          minHeight = 140
+                          setBackgroundResource(R.drawable.go_home_button_bg)
                           setTextColor(Color.BLACK)
                           setOnClickListener {
+                              lastDismissedMs = System.currentTimeMillis()
                               hide()
                               service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                           }
                       }
 
-                      container.addView(title)
-                      container.addView(detail)
-                      container.addView(goHomeButton)
+                      bottomBar.addView(
+                          goHomeButton,
+                          LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                          )
+                      )
+
+                      root.addView(
+                          scroll,
+                          FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT
+                          )
+                      )
+
+                      root.addView(
+                          bottomBar,
+                          FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              Gravity.BOTTOM
+                          )
+                      )
 
                       val params = WindowManager.LayoutParams(
                           WindowManager.LayoutParams.MATCH_PARENT,
@@ -338,11 +405,14 @@ jobs:
                           PixelFormat.TRANSLUCENT
                       ).apply {
                           gravity = Gravity.CENTER
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                              layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                          }
                       }
 
                       try {
-                          wm.addView(container, params)
-                          overlayView = container
+                          wm.addView(root, params)
+                          overlayView = root
                           isShowing = true
                       } catch (_: Exception) {
                           overlayView = null
@@ -383,54 +453,112 @@ jobs:
           object PackageDefense {
               private const val TAG = "UISecurity"
               private const val PREFS_NAME = "uisecurity"
-              private const val KEY_TARGET = "target_package"
+              private const val KEY_TARGETS = "target_packages"
+              private const val KEY_KEYWORDS = "target_keywords"
 
-              fun targetPackage(context: Context): String {
-                  return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                      .getString(KEY_TARGET, BuildConfig.DEFAULT_TARGET_PACKAGE)
-                      ?.trim()
-                      ?.ifEmpty { BuildConfig.DEFAULT_TARGET_PACKAGE }
-                      ?: BuildConfig.DEFAULT_TARGET_PACKAGE
+              private fun splitList(raw: String?): List<String> {
+                  return raw
+                      ?.split(",", "\n", ";")
+                      ?.map { it.trim() }
+                      ?.filter { it.isNotEmpty() }
+                      ?.distinct()
+                      ?: emptyList()
               }
 
-              fun setTargetPackage(context: Context, pkg: String) {
-                  val cleaned = pkg.trim().ifEmpty { BuildConfig.DEFAULT_TARGET_PACKAGE }
+              fun defaultTargets(): List<String> = splitList(BuildConfig.DEFAULT_TARGET_PACKAGES)
+
+              fun defaultKeywords(): List<String> = splitList(BuildConfig.DEFAULT_KEYWORDS)
+
+              fun targetPackages(context: Context): List<String> {
+                  val parsed = splitList(
+                      context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                          .getString(KEY_TARGETS, null)
+                  )
+                  return if (parsed.isEmpty()) defaultTargets() else parsed
+              }
+
+              fun targetPackagesText(context: Context): String = targetPackages(context).joinToString("\n")
+
+              fun setTargetPackages(context: Context, rawInput: String) {
+                  val cleaned = splitList(rawInput)
+                  val finalList = if (cleaned.isEmpty()) defaultTargets() else cleaned
                   context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                       .edit()
-                      .putString(KEY_TARGET, cleaned)
+                      .putString(KEY_TARGETS, finalList.joinToString(","))
                       .apply()
               }
 
-              fun isRelatedPackage(packageName: String?, target: String): Boolean {
-                  if (packageName.isNullOrBlank()) return false
-                  val cleanPkg = packageName.trim()
-                  val cleanTarget = target.trim()
-                  return cleanPkg == cleanTarget ||
-                      cleanPkg.startsWith("$cleanTarget.") ||
-                      cleanPkg.startsWith("$cleanTarget:")
+              fun targetKeywords(context: Context): List<String> {
+                  val parsed = splitList(
+                      context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                          .getString(KEY_KEYWORDS, null)
+                  )
+                  return if (parsed.isEmpty()) defaultKeywords() else parsed
               }
 
-              fun inspect(context: Context): String {
-                  val target = targetPackage(context)
-                  return try {
-                      val info = context.packageManager.getApplicationInfo(
-                          target,
-                          PackageManager.ApplicationInfoFlags.of(0)
-                      )
-                      if (info.enabled) "TARGET FOUND: installed and enabled"
-                      else "TARGET FOUND: installed but disabled"
-                  } catch (_: PackageManager.NameNotFoundException) {
-                      "Target package not found or not visible"
-                  } catch (e: Exception) {
-                      Log.e(TAG, "Package inspection failed", e)
-                      "Could not inspect target: ${e.javaClass.simpleName}"
+              fun targetKeywordsText(context: Context): String = targetKeywords(context).joinToString(", ")
+
+              fun setTargetKeywords(context: Context, rawInput: String) {
+                  val cleaned = splitList(rawInput)
+                  val finalList = if (cleaned.isEmpty()) defaultKeywords() else cleaned
+                  context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                      .edit()
+                      .putString(KEY_KEYWORDS, finalList.joinToString(","))
+                      .apply()
+              }
+
+              fun matchingTarget(packageName: String?, targets: List<String>): String? {
+                  if (packageName.isNullOrBlank()) return null
+                  val cleanPkg = packageName.trim()
+                  for (target in targets) {
+                      val cleanTarget = target.trim()
+                      if (cleanTarget.isEmpty()) continue
+                      if (
+                          cleanPkg == cleanTarget ||
+                          cleanPkg.startsWith("$cleanTarget.") ||
+                          cleanPkg.startsWith("$cleanTarget:")
+                      ) {
+                          return cleanTarget
+                      }
+                  }
+                  return null
+              }
+
+              fun matchingKeyword(textBlob: String, keywords: List<String>): String? {
+                  if (textBlob.isBlank()) return null
+                  val lower = textBlob.lowercase()
+                  for (kw in keywords) {
+                      val cleanKw = kw.trim().lowercase()
+                      if (cleanKw.isNotEmpty() && lower.contains(cleanKw)) {
+                          return kw.trim()
+                      }
+                  }
+                  return null
+              }
+
+              fun inspectAll(context: Context): String {
+                  val targets = targetPackages(context)
+                  return targets.joinToString(" | ") { target ->
+                      val state = try {
+                          val info = context.packageManager.getApplicationInfo(
+                              target,
+                              PackageManager.ApplicationInfoFlags.of(0)
+                          )
+                          if (info.enabled) "installed" else "disabled"
+                      } catch (_: PackageManager.NameNotFoundException) {
+                          "not found"
+                      } catch (e: Exception) {
+                          Log.e(TAG, "Package inspection failed for $target", e)
+                          "error:${e.javaClass.simpleName}"
+                      }
+                      "$target ($state)"
                   }
               }
 
               fun requestUninstall(context: Context) {
-                  val target = targetPackage(context)
+                  val primary = targetPackages(context).firstOrNull() ?: return
                   try {
-                      val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$target"))
+                      val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$primary"))
                           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                       context.startActivity(intent)
                   } catch (e: Exception) {
@@ -444,18 +572,46 @@ jobs:
           package com.uisecurity.app
 
           import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.content.pm.PackageManager
           import android.provider.Settings
           import android.util.Log
           import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
 
           class SecurityAccessibilityService : AccessibilityService() {
 
               private var lastHomeActionMs = 0L
               private var lastNotifyMs = 0L
 
+              private fun isLauncherPackage(packageName: String): Boolean {
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                  val resolved = packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                  return resolved?.activityInfo?.packageName == packageName
+              }
+
+              private fun collectNodeText(node: AccessibilityNodeInfo?, out: StringBuilder, depth: Int = 0) {
+                  if (node == null || depth > 8 || out.length > 4000) return
+                  node.text?.let { out.append(it).append(' ') }
+                  node.contentDescription?.let { out.append(it).append(' ') }
+                  for (i in 0 until node.childCount) {
+                      val child = node.getChild(i) ?: continue
+                      collectNodeText(child, out, depth + 1)
+                      child.recycle()
+                  }
+              }
+
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
                   val detectedPackage = event?.packageName?.toString() ?: return
-                  val target = PackageDefense.targetPackage(this)
+                  if (detectedPackage == packageName) return
+
+                  if (isLauncherPackage(detectedPackage)) {
+                      OverlayBlocker.hide()
+                      return
+                  }
+
+                  val targets = PackageDefense.targetPackages(this)
+                  val keywords = PackageDefense.targetKeywords(this)
                   val now = System.currentTimeMillis()
 
                   getSharedPreferences("uisecurity", MODE_PRIVATE)
@@ -464,19 +620,36 @@ jobs:
                       .putLong("last_seen", now)
                       .apply()
 
-                  if (PackageDefense.isRelatedPackage(detectedPackage, target)) {
-                      val className = event?.className?.toString() ?: "window"
-                      val matchedSource = "$detectedPackage ($className)"
+                  val className = event?.className?.toString() ?: "window"
+                  val matchedSource = "$detectedPackage ($className)"
+
+                  val matchedTarget = PackageDefense.matchingTarget(detectedPackage, targets)
+                  var matchedReason: String? = matchedTarget?.let { "Package: $it" }
+
+                  if (matchedReason == null) {
+                      val textBuilder = StringBuilder()
+                      event?.text?.forEach { textBuilder.append(it).append(' ') }
+                      rootInActiveWindow?.let { root ->
+                          collectNodeText(root, textBuilder)
+                          root.recycle()
+                      }
+                      PackageDefense.matchingKeyword(textBuilder.toString(), keywords)?.let { kw ->
+                          matchedReason = "Keyword: $kw"
+                      }
+                  }
+
+                  if (matchedReason != null) {
+                      if (OverlayBlocker.isInCooldown(2000L)) return
 
                       getSharedPreferences("uisecurity", MODE_PRIVATE)
                           .edit()
-                          .putString("last_blocked", "$matchedSource @ $now")
+                          .putString("last_blocked", "$matchedReason via $matchedSource @ $now")
                           .apply()
 
-                      Log.w("UISecurity", "Blocked target-related window: $matchedSource")
+                      Log.w("UISecurity", "Blocked match: $matchedReason on $matchedSource")
 
                       if (Settings.canDrawOverlays(this)) {
-                          OverlayBlocker.showUntilHome(this, target, matchedSource)
+                          OverlayBlocker.showUntilHome(this, matchedReason!!, matchedSource)
                       } else if (now - lastHomeActionMs > 3000L) {
                           lastHomeActionMs = now
                           performGlobalAction(GLOBAL_ACTION_HOME)
@@ -487,7 +660,7 @@ jobs:
                           AlertHelper.notifyEvent(
                               this,
                               "UI Security Block Active",
-                              "Detected $matchedSource. Tap Go Home on the overlay to exit.",
+                              "$matchedReason on $matchedSource. Tap GO HOME (UNLOCK) to exit.",
                               2001
                           )
                       }
@@ -523,11 +696,12 @@ jobs:
 
               override fun onReceive(context: Context, intent: Intent) {
                   val changedPackage = intent.data?.schemeSpecificPart ?: return
-                  val target = PackageDefense.targetPackage(context)
+                  val targets = PackageDefense.targetPackages(context)
+                  val matchedTarget = PackageDefense.matchingTarget(changedPackage, targets)
 
-                  if (PackageDefense.isRelatedPackage(changedPackage, target)) {
-                      val status = PackageDefense.inspect(context)
-                      val summary = "$changedPackage: $status (${intent.action})"
+                  if (matchedTarget != null) {
+                      val status = PackageDefense.inspectAll(context)
+                      val summary = "$changedPackage (matched $matchedTarget): $status (${intent.action})"
 
                       Log.w("UISecurity", "Target package change. $summary")
                       context.getSharedPreferences("uisecurity", Context.MODE_PRIVATE)
@@ -570,6 +744,7 @@ jobs:
 
               private lateinit var status: TextView
               private lateinit var targetInput: EditText
+              private lateinit var keywordInput: EditText
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -588,10 +763,34 @@ jobs:
                       setTextColor(Color.BLACK)
                   }
 
+                  val pkgLabel = TextView(this).apply {
+                      text = "Target packages (one per line or comma-separated):"
+                      textSize = 14f
+                      setTextColor(Color.DKGRAY)
+                      setPadding(0, 18, 0, 6)
+                  }
+
                   targetInput = EditText(this).apply {
-                      setText(PackageDefense.targetPackage(this@MainActivity))
-                      hint = "Target package name"
+                      setText(PackageDefense.targetPackagesText(this@MainActivity))
+                      hint = "com.watuke.app\ncom.samsung.android.kgclient"
                       setTextColor(Color.BLACK)
+                      setHintTextColor(Color.GRAY)
+                      minLines = 2
+                  }
+
+                  val kwLabel = TextView(this).apply {
+                      text = "Screen keywords to trap (comma-separated):"
+                      textSize = 14f
+                      setTextColor(Color.DKGRAY)
+                      setPadding(0, 14, 0, 6)
+                  }
+
+                  keywordInput = EditText(this).apply {
+                      setText(PackageDefense.targetKeywordsText(this@MainActivity))
+                      hint = "fanya malipo ya siku, watu, 650880"
+                      setTextColor(Color.BLACK)
+                      setHintTextColor(Color.GRAY)
+                      minLines = 2
                   }
 
                   status = TextView(this).apply {
@@ -616,11 +815,15 @@ jobs:
                   }
 
                   layout.addView(heading)
+                  layout.addView(pkgLabel)
                   layout.addView(targetInput)
+                  layout.addView(kwLabel)
+                  layout.addView(keywordInput)
                   layout.addView(status)
 
-                  addButton("Save target package") {
-                      PackageDefense.setTargetPackage(this, targetInput.text.toString())
+                  addButton("Save packages & keywords") {
+                      PackageDefense.setTargetPackages(this, targetInput.text.toString())
+                      PackageDefense.setTargetKeywords(this, keywordInput.text.toString())
                       refreshStatus()
                   }
 
@@ -660,7 +863,7 @@ jobs:
                       )
                   }
 
-                  addButton("Request removal of target package") {
+                  addButton("Request removal of first target package") {
                       PackageDefense.requestUninstall(this)
                   }
 
@@ -688,14 +891,16 @@ jobs:
                   val lastPackage = prefs.getString("last_package", "No package event recorded")
                   val lastBlocked = prefs.getString("last_blocked", "None yet")
                   val lastEvent = prefs.getString("package_event", "No target package change recorded")
-                  val target = PackageDefense.targetPackage(this)
+                  val targets = PackageDefense.targetPackages(this).joinToString(", ")
+                  val keywords = PackageDefense.targetKeywords(this).joinToString(", ")
                   val overlayOk = Settings.canDrawOverlays(this)
                   val pm = getSystemService(POWER_SERVICE) as PowerManager
                   val batteryExempt = pm.isIgnoringBatteryOptimizations(packageName)
 
                   status.text = buildString {
-                      append("Target: $target (matches exact + sub-packages/processes)\n\n")
-                      append("Package status: ${PackageDefense.inspect(this@MainActivity)}\n\n")
+                      append("Targets: $targets (exact + sub-packages/processes)\n")
+                      append("Keywords: $keywords\n\n")
+                      append("Package status: ${PackageDefense.inspectAll(this@MainActivity)}\n\n")
                       append("Overlay permission: ${if (overlayOk) "GRANTED" else "NOT GRANTED"}\n")
                       append("Battery optimization exempt: ${if (batteryExempt) "YES" else "NO"}\n\n")
                       append("Last app reported by Android: $lastPackage\n")
