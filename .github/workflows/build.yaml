@@ -122,8 +122,8 @@ jobs:
                   applicationId = "com.uisecurity.app"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 2
-                  versionName = "1.2"
+                  versionCode = 4
+                  versionName = "1.4"
                   buildConfigField("String", "DEFAULT_TARGET_PACKAGES", "\"com.watuke.app,com.samsung.android.kgclient\"")
                   buildConfigField("String", "DEFAULT_KEYWORDS", "\"fanya malipo ya siku,malipo ya siku,shilingi,watu,650880,paybill\"")
               }
@@ -209,7 +209,8 @@ jobs:
               xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:notificationTimeout="200"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows"
+              android:notificationTimeout="100"
               android:canRetrieveWindowContent="true"
               android:description="@string/accessibility_description" />
           EOF
@@ -217,7 +218,7 @@ jobs:
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">UI Security</string>
-              <string name="accessibility_description">Monitors foreground windows, sends quiet alerts, waits 3 seconds before locking, and uses Back + explicit Home launcher intent on unlock.</string>
+              <string name="accessibility_description">Monitors foreground and interactive windows, triggers immediately on com.watuke.app and com.samsung.android.kgclient, waits 3s on keywords with two-stage Dismiss, and uses Accessibility Overlay with Back + Home launcher intent on unlock.</string>
           </resources>
           EOF
 
@@ -226,6 +227,15 @@ jobs:
           <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
               <solid android:color="#FFFFFF" />
               <stroke android:width="3dp" android:color="#22C55E" />
+              <corners android:radius="14dp" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/dismiss_button_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#1F2937" />
+              <stroke android:width="2dp" android:color="#9CA3AF" />
               <corners android:radius="14dp" />
           </shape>
           EOF
@@ -291,6 +301,7 @@ jobs:
           import android.os.Build
           import android.os.Handler
           import android.os.Looper
+          import android.util.Log
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
@@ -302,11 +313,14 @@ jobs:
           import android.widget.TextView
 
           object OverlayBlocker {
+              private const val TAG = "UISecurity"
               private val mainHandler = Handler(Looper.getMainLooper())
               private var overlayView: View? = null
               private var windowManager: WindowManager? = null
               private var isShowing = false
               private var lastDismissedMs = 0L
+
+              fun isShowing(): Boolean = isShowing
 
               fun isInCooldown(cooldownMs: Long = 15000L): Boolean {
                   return System.currentTimeMillis() - lastDismissedMs < cooldownMs
@@ -326,12 +340,20 @@ jobs:
                           homeIntent.setPackage(launcherPkg)
                       }
                       service.startActivity(homeIntent)
-                  } catch (_: Exception) {
+                  } catch (e: Exception) {
+                      Log.e(TAG, "launchHomeScreen intent failed", e)
                   }
                   service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
               }
 
-              fun showUntilHome(service: AccessibilityService, matchedReason: String, matchedSource: String) {
+              fun showUntilHome(
+                  service: AccessibilityService,
+                  matchedReason: String,
+                  matchedSource: String,
+                  showDismissButton: Boolean = false,
+                  dismissLabel: String = "DISMISS (10s snooze)",
+                  onDismiss: (() -> Unit)? = null
+              ) {
                   mainHandler.post {
                       if (isShowing) return@post
 
@@ -346,7 +368,7 @@ jobs:
 
                       val scroll = ScrollView(service).apply {
                           isFillViewport = true
-                          setPadding(48, 96, 48, 220)
+                          setPadding(48, 96, 48, 360)
                       }
 
                       val content = LinearLayout(service).apply {
@@ -361,8 +383,14 @@ jobs:
                           gravity = Gravity.CENTER
                       }
 
+                      val hintText = if (showDismissButton) {
+                          "Tap DISMISS to stay on this screen, or GO HOME (UNLOCK) to exit."
+                      } else {
+                          "Tap GO HOME (UNLOCK) below to exit to Home."
+                      }
+
                       val detail = TextView(service).apply {
-                          text = "Stayed >3s on screen\n\nMatch: $matchedReason\n\nSource: $matchedSource\n\nTap GO HOME (UNLOCK) below to exit to Home."
+                          text = "Match: $matchedReason\n\nSource: $matchedSource\n\n$hintText"
                           textSize = 16f
                           setTextColor(Color.parseColor("#E5E7EB"))
                           gravity = Gravity.CENTER
@@ -376,7 +404,29 @@ jobs:
                       val bottomBar = LinearLayout(service).apply {
                           orientation = LinearLayout.VERTICAL
                           setBackgroundColor(Color.parseColor("#111827"))
-                          setPadding(36, 28, 36, 72)
+                          setPadding(36, 28, 36, 120)
+                      }
+
+                      if (showDismissButton && onDismiss != null) {
+                          val dismissButton = Button(service).apply {
+                              text = dismissLabel
+                              contentDescription = dismissLabel
+                              textSize = 16f
+                              minHeight = 128
+                              setBackgroundResource(R.drawable.dismiss_button_bg)
+                              setTextColor(Color.WHITE)
+                              setOnClickListener {
+                                  hide()
+                                  onDismiss()
+                              }
+                          }
+                          val dismissLp = LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                          ).apply {
+                              bottomMargin = 20
+                          }
+                          bottomBar.addView(dismissButton, dismissLp)
                       }
 
                       val goHomeButton = Button(service).apply {
@@ -392,7 +442,7 @@ jobs:
                               service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                               mainHandler.postDelayed({
                                   launchHomeScreen(service)
-                              }, 250L)
+                              }, 200L)
                           }
                       }
 
@@ -424,14 +474,14 @@ jobs:
                       val params = WindowManager.LayoutParams(
                           WindowManager.LayoutParams.MATCH_PARENT,
                           WindowManager.LayoutParams.MATCH_PARENT,
-                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                           PixelFormat.TRANSLUCENT
                       ).apply {
                           gravity = Gravity.CENTER
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                              layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                              layoutInDisplayCutoutMode =
+                                  WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                           }
                       }
 
@@ -439,9 +489,12 @@ jobs:
                           wm.addView(root, params)
                           overlayView = root
                           isShowing = true
-                      } catch (_: Exception) {
+                          Log.i(TAG, "Accessibility overlay shown for: $matchedReason")
+                      } catch (e: Exception) {
+                          Log.e(TAG, "addView failed, falling back to Home", e)
                           overlayView = null
                           isShowing = false
+                          launchHomeScreen(service)
                       }
                   }
               }
@@ -455,7 +508,8 @@ jobs:
                       } catch (_: Exception) {
                           try {
                               wm.removeView(view)
-                          } catch (_: Exception) {
+                          } catch (e: Exception) {
+                              Log.e(TAG, "removeView failed", e)
                           }
                       } finally {
                           overlayView = null
@@ -473,6 +527,7 @@ jobs:
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.net.Uri
+          import android.os.Build
           import android.util.Log
           import java.util.regex.Pattern
 
@@ -562,14 +617,19 @@ jobs:
 
               fun matchingKeyword(textBlob: String, keywords: List<String>): String? {
                   if (textBlob.isBlank()) return null
-                  val lower = textBlob.lowercase()
+                  val normalizedBlob = textBlob.lowercase().replace(Regex("\\s+"), " ")
                   for (kw in keywords) {
-                      val cleanKw = kw.trim().lowercase()
+                      val cleanKw = kw.trim().lowercase().replace(Regex("\\s+"), " ")
                       if (cleanKw.isEmpty()) continue
-                      val regex = Pattern.compile("\\b" + Pattern.quote(cleanKw) + "\\b")
-                      if (regex.matcher(lower).find()) {
-                          return kw.trim()
+                      val isSingleWord = cleanKw.matches(Regex("[a-z0-9_]+"))
+                      val matched = if (isSingleWord) {
+                          Pattern.compile("(?<!\\p{L})" + Pattern.quote(cleanKw) + "(?!\\p{L})")
+                              .matcher(normalizedBlob)
+                              .find()
+                      } else {
+                          normalizedBlob.contains(cleanKw)
                       }
+                      if (matched) return kw.trim()
                   }
                   return null
               }
@@ -578,10 +638,15 @@ jobs:
                   val targets = targetPackages(context)
                   return targets.joinToString(" | ") { target ->
                       val state = try {
-                          val info = context.packageManager.getApplicationInfo(
-                              target,
-                              PackageManager.ApplicationInfoFlags.of(0)
-                          )
+                          val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              context.packageManager.getApplicationInfo(
+                                  target,
+                                  PackageManager.ApplicationInfoFlags.of(0)
+                              )
+                          } else {
+                              @Suppress("DEPRECATION")
+                              context.packageManager.getApplicationInfo(target, 0)
+                          }
                           if (info.enabled) "installed" else "disabled"
                       } catch (_: PackageManager.NameNotFoundException) {
                           "not found"
@@ -614,7 +679,6 @@ jobs:
           import android.content.pm.PackageManager
           import android.os.Handler
           import android.os.Looper
-          import android.provider.Settings
           import android.util.Log
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
@@ -624,12 +688,17 @@ jobs:
               private val mainHandler = Handler(Looper.getMainLooper())
               private var pendingLockRunnable: Runnable? = null
               private var pendingSignature: String? = null
+              private var snoozeReappearRunnable: Runnable? = null
 
-              private var lastHomeActionMs = 0L
+              private var activeAppPackage: String? = null
+              private val snoozedOnceSignatures = mutableSetOf<String>()
+              private val mutedSignatures = mutableSetOf<String>()
+
               private var lastNotifyMs = 0L
               private var lastNotifySignature: String? = null
 
               private val dwellMs = 3000L
+              private val snoozeMs = 10000L
               private val overlayCooldownMs = 15000L
               private val notifyCooldownMs = 15000L
 
@@ -645,6 +714,17 @@ jobs:
                   pendingSignature = null
               }
 
+              private fun cancelSnoozeReappear() {
+                  snoozeReappearRunnable?.let { mainHandler.removeCallbacks(it) }
+                  snoozeReappearRunnable = null
+              }
+
+              private fun clearPageMutes() {
+                  cancelSnoozeReappear()
+                  snoozedOnceSignatures.clear()
+                  mutedSignatures.clear()
+              }
+
               private fun collectNodeText(node: AccessibilityNodeInfo?, out: StringBuilder, depth: Int = 0) {
                   if (node == null || depth > 8 || out.length > 4000) return
                   node.text?.let { out.append(it).append(' ') }
@@ -656,6 +736,54 @@ jobs:
                   }
               }
 
+              private fun showKeywordOverlay(
+                  detectedPackage: String,
+                  signature: String,
+                  matchedReason: String,
+                  matchedSource: String
+              ) {
+                  if (signature in mutedSignatures) return
+
+                  val isSecondStage = signature in snoozedOnceSignatures
+                  val dismissLabel = if (isSecondStage) {
+                      "DISMISS (Mute on this page)"
+                  } else {
+                      "DISMISS (Snooze 10s)"
+                  }
+
+                  OverlayBlocker.showUntilHome(
+                      service = this,
+                      matchedReason = matchedReason,
+                      matchedSource = matchedSource,
+                      showDismissButton = true,
+                      dismissLabel = dismissLabel,
+                      onDismiss = {
+                          if (!isSecondStage) {
+                              // First dismiss: snooze 10 seconds, then blink back once
+                              snoozedOnceSignatures.add(signature)
+                              cancelSnoozeReappear()
+                              val reappear = Runnable {
+                                  if (signature in mutedSignatures) return@Runnable
+                                  val root = rootInActiveWindow
+                                  val currentPkg = root?.packageName?.toString()
+                                  root?.recycle()
+                                  if (currentPkg == null || currentPkg == detectedPackage) {
+                                      showKeywordOverlay(detectedPackage, signature, matchedReason, matchedSource)
+                                  }
+                                  snoozeReappearRunnable = null
+                              }
+                              snoozeReappearRunnable = reappear
+                              mainHandler.postDelayed(reappear, snoozeMs)
+                          } else {
+                              // Second dismiss: mute until user leaves this page/app
+                              cancelSnoozeReappear()
+                              mutedSignatures.add(signature)
+                              Log.i("UISecurity", "Keyword muted until leaving $detectedPackage: $signature")
+                          }
+                      }
+                  )
+              }
+
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
                   if (event == null) return
                   if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) return
@@ -664,12 +792,19 @@ jobs:
                   if (detectedPackage == packageName) return
 
                   if (isLauncherPackage(detectedPackage)) {
+                      activeAppPackage = null
+                      clearPageMutes()
                       cancelPendingLock()
                       OverlayBlocker.hide()
                       return
                   }
 
                   if (detectedPackage == "com.android.systemui") return
+
+                  if (activeAppPackage != null && activeAppPackage != detectedPackage) {
+                      clearPageMutes()
+                  }
+                  activeAppPackage = detectedPackage
 
                   val targets = PackageDefense.targetPackages(this)
                   val keywords = PackageDefense.targetKeywords(this)
@@ -685,6 +820,7 @@ jobs:
                   val matchedSource = "$detectedPackage ($className)"
 
                   val matchedTarget = PackageDefense.matchingTarget(detectedPackage, targets)
+                  val isImmediatePackageMatch = matchedTarget != null
                   var matchedReason: String? = matchedTarget?.let { "Package: $it" }
 
                   if (matchedReason == null && !PackageDefense.isIgnoredForKeywords(detectedPackage)) {
@@ -705,6 +841,10 @@ jobs:
                   }
 
                   val signature = "$detectedPackage|$matchedReason"
+                  if (!isImmediatePackageMatch && (signature in mutedSignatures || snoozeReappearRunnable != null)) {
+                      return
+                  }
+
                   if (OverlayBlocker.isInCooldown(overlayCooldownMs)) return
 
                   if (now - lastNotifyMs > notifyCooldownMs || lastNotifySignature != signature) {
@@ -713,18 +853,41 @@ jobs:
                       AlertHelper.notifyEvent(
                           this,
                           "UI Security Alert",
-                          "$matchedReason detected on $detectedPackage. Waiting 3s before lock.",
+                          if (isImmediatePackageMatch) {
+                              "$matchedReason detected. Triggering blocker immediately."
+                          } else {
+                              "$matchedReason detected on $detectedPackage. Waiting 3s before lock."
+                          },
                           2001
                       )
+                  }
+
+                  val capturedReason = matchedReason!!
+                  if (isImmediatePackageMatch) {
+                      cancelPendingLock()
+                      cancelSnoozeReappear()
+                      getSharedPreferences("uisecurity", MODE_PRIVATE)
+                          .edit()
+                          .putString("last_blocked", "$capturedReason via $matchedSource @ $now")
+                          .apply()
+                      Log.w("UISecurity", "Immediate target lock: $capturedReason on $matchedSource")
+                      OverlayBlocker.showUntilHome(
+                          service = this,
+                          matchedReason = capturedReason,
+                          matchedSource = matchedSource,
+                          showDismissButton = false
+                      )
+                      return
                   }
 
                   if (pendingSignature == signature) return
 
                   cancelPendingLock()
                   pendingSignature = signature
-                  val capturedReason = matchedReason!!
                   val runnable = Runnable {
-                      val currentPkg = rootInActiveWindow?.packageName?.toString()
+                      val root = rootInActiveWindow
+                      val currentPkg = root?.packageName?.toString()
+                      root?.recycle()
                       if (currentPkg != null && currentPkg != detectedPackage) {
                           cancelPendingLock()
                           return@Runnable
@@ -737,13 +900,7 @@ jobs:
                           .apply()
 
                       Log.w("UISecurity", "3s dwell reached. Locking: $capturedReason on $matchedSource")
-
-                      if (Settings.canDrawOverlays(this)) {
-                          OverlayBlocker.showUntilHome(this, capturedReason, matchedSource)
-                      } else if (triggeredAt - lastHomeActionMs > 3000L) {
-                          lastHomeActionMs = triggeredAt
-                          OverlayBlocker.launchHomeScreen(this)
-                      }
+                      showKeywordOverlay(detectedPackage, signature, capturedReason, matchedSource)
                       pendingLockRunnable = null
                       pendingSignature = null
                   }
@@ -753,17 +910,19 @@ jobs:
 
               override fun onInterrupt() {
                   cancelPendingLock()
+                  cancelSnoozeReappear()
                   Log.w("UISecurity", "Accessibility monitoring interrupted")
               }
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
                   AlertHelper.ensureChannel(this)
-                  Log.i("UISecurity", "Accessibility protection connected (3s dwell + Home intent)")
+                  Log.i("UISecurity", "Accessibility protection connected (v1.4: strict targets + two-stage keyword Dismiss)")
               }
 
               override fun onDestroy() {
                   cancelPendingLock()
+                  clearPageMutes()
                   OverlayBlocker.hide()
                   super.onDestroy()
               }
@@ -839,12 +998,12 @@ jobs:
 
                   val layout = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(36, 36, 36, 36)
+                      setPadding(36, 36, 36, 180)
                       setBackgroundColor(Color.WHITE)
                   }
 
                   val heading = TextView(this).apply {
-                      text = "UI SECURITY (3s Timer)"
+                      text = "UI SECURITY v1.4"
                       textSize = 26f
                       setTextColor(Color.BLACK)
                   }
@@ -865,7 +1024,7 @@ jobs:
                   }
 
                   val kwLabel = TextView(this).apply {
-                      text = "Screen keywords to trap (comma-separated, whole-word):"
+                      text = "Screen keywords to trap (comma-separated):"
                       textSize = 14f
                       setTextColor(Color.DKGRAY)
                       setPadding(0, 14, 0, 6)
@@ -984,7 +1143,8 @@ jobs:
                   val batteryExempt = pm.isIgnoringBatteryOptimizations(packageName)
 
                   status.text = buildString {
-                      append("Mode: 3s dwell timer + 15s cooldown\n")
+                      append("Mode: Immediate target lock + 3s keyword timer (two-stage Dismiss)\n")
+                      append("Overlay type: TYPE_ACCESSIBILITY_OVERLAY\n")
                       append("Ignored for keywords: System UI, WhatsApp\n\n")
                       append("Targets: $targets\n")
                       append("Keywords: $keywords\n\n")
@@ -1013,7 +1173,7 @@ jobs:
           chmod +x ./gradlew
 
       - name: Build UI Security APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug --stacktrace --warning-mode summary
 
       - name: Verify APK
         run: |
