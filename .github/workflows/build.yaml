@@ -122,8 +122,8 @@ jobs:
                   applicationId = "com.uisecurity.app"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 4
-                  versionName = "1.4"
+                  versionCode = 5
+                  versionName = "1.5"
                   buildConfigField("String", "DEFAULT_TARGET_PACKAGES", "\"com.watuke.app,com.samsung.android.kgclient\"")
                   buildConfigField("String", "DEFAULT_KEYWORDS", "\"fanya malipo ya siku,malipo ya siku,shilingi,watu,650880,paybill\"")
               }
@@ -218,7 +218,7 @@ jobs:
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">UI Security</string>
-              <string name="accessibility_description">Monitors foreground and interactive windows, triggers immediately on com.watuke.app and com.samsung.android.kgclient, waits 3s on keywords with two-stage Dismiss, and uses Accessibility Overlay with Back + Home launcher intent on unlock.</string>
+              <string name="accessibility_description">Monitors foreground and interactive windows, triggers on com.watuke.app and com.samsung.android.kgclient, waits 3s on keywords with two-stage Dismiss, and uses Accessibility Overlay with Back + Home launcher intent on unlock.</string>
           </resources>
           EOF
 
@@ -350,7 +350,7 @@ jobs:
                   service: AccessibilityService,
                   matchedReason: String,
                   matchedSource: String,
-                  showDismissButton: Boolean = false,
+                  showDismissButton: Boolean = true,
                   dismissLabel: String = "DISMISS (10s snooze)",
                   onDismiss: (() -> Unit)? = null
               ) {
@@ -368,7 +368,7 @@ jobs:
 
                       val scroll = ScrollView(service).apply {
                           isFillViewport = true
-                          setPadding(48, 96, 48, 360)
+                          setPadding(48, 96, 48, 420)
                       }
 
                       val content = LinearLayout(service).apply {
@@ -384,7 +384,7 @@ jobs:
                       }
 
                       val hintText = if (showDismissButton) {
-                          "Tap DISMISS to stay on this screen, or GO HOME (UNLOCK) to exit."
+                          "Tap DISMISS to close this overlay, or GO HOME (UNLOCK) to exit."
                       } else {
                           "Tap GO HOME (UNLOCK) below to exit to Home."
                       }
@@ -404,27 +404,28 @@ jobs:
                       val bottomBar = LinearLayout(service).apply {
                           orientation = LinearLayout.VERTICAL
                           setBackgroundColor(Color.parseColor("#111827"))
-                          setPadding(36, 28, 36, 120)
+                          setPadding(36, 24, 36, 48)
                       }
 
-                      if (showDismissButton && onDismiss != null) {
+                      if (showDismissButton) {
                           val dismissButton = Button(service).apply {
                               text = dismissLabel
                               contentDescription = dismissLabel
                               textSize = 16f
-                              minHeight = 128
+                              minimumHeight = 112
                               setBackgroundResource(R.drawable.dismiss_button_bg)
                               setTextColor(Color.WHITE)
                               setOnClickListener {
+                                  lastDismissedMs = System.currentTimeMillis()
                                   hide()
-                                  onDismiss()
+                                  onDismiss?.invoke()
                               }
                           }
                           val dismissLp = LinearLayout.LayoutParams(
                               ViewGroup.LayoutParams.MATCH_PARENT,
                               ViewGroup.LayoutParams.WRAP_CONTENT
                           ).apply {
-                              bottomMargin = 20
+                              bottomMargin = 16
                           }
                           bottomBar.addView(dismissButton, dismissLp)
                       }
@@ -433,7 +434,7 @@ jobs:
                           text = "GO HOME (UNLOCK)"
                           contentDescription = "Go Home"
                           textSize = 18f
-                          minHeight = 140
+                          minimumHeight = 120
                           setBackgroundResource(R.drawable.go_home_button_bg)
                           setTextColor(Color.BLACK)
                           setOnClickListener {
@@ -759,7 +760,6 @@ jobs:
                       dismissLabel = dismissLabel,
                       onDismiss = {
                           if (!isSecondStage) {
-                              // First dismiss: snooze 10 seconds, then blink back once
                               snoozedOnceSignatures.add(signature)
                               cancelSnoozeReappear()
                               val reappear = Runnable {
@@ -775,7 +775,6 @@ jobs:
                               snoozeReappearRunnable = reappear
                               mainHandler.postDelayed(reappear, snoozeMs)
                           } else {
-                              // Second dismiss: mute until user leaves this page/app
                               cancelSnoozeReappear()
                               mutedSignatures.add(signature)
                               Log.i("UISecurity", "Keyword muted until leaving $detectedPackage: $signature")
@@ -875,7 +874,8 @@ jobs:
                           service = this,
                           matchedReason = capturedReason,
                           matchedSource = matchedSource,
-                          showDismissButton = false
+                          showDismissButton = true,
+                          dismissLabel = "DISMISS (15s snooze)"
                       )
                       return
                   }
@@ -917,7 +917,7 @@ jobs:
               override fun onServiceConnected() {
                   super.onServiceConnected()
                   AlertHelper.ensureChannel(this)
-                  Log.i("UISecurity", "Accessibility protection connected (v1.4: strict targets + two-stage keyword Dismiss)")
+                  Log.i("UISecurity", "Accessibility protection connected (v1.5: Dismiss enabled on target & keyword overlays)")
               }
 
               override fun onDestroy() {
@@ -1003,7 +1003,7 @@ jobs:
                   }
 
                   val heading = TextView(this).apply {
-                      text = "UI SECURITY v1.4"
+                      text = "UI SECURITY v1.5"
                       textSize = 26f
                       setTextColor(Color.BLACK)
                   }
@@ -1143,7 +1143,7 @@ jobs:
                   val batteryExempt = pm.isIgnoringBatteryOptimizations(packageName)
 
                   status.text = buildString {
-                      append("Mode: Immediate target lock + 3s keyword timer (two-stage Dismiss)\n")
+                      append("Mode: Target lock + 3s keyword timer (Dismiss enabled)\n")
                       append("Overlay type: TYPE_ACCESSIBILITY_OVERLAY\n")
                       append("Ignored for keywords: System UI, WhatsApp\n\n")
                       append("Targets: $targets\n")
